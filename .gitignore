@@ -26,3 +26,6 @@ MEMORY_LOG.md
 # Tier-3 eval grading output -- regenerated per run, not committed
 evals/results/*
 !evals/results/.gitkeep
+
+# Antigravity
+*/system/run-workflow/

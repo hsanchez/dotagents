@@ -4,6 +4,8 @@ dotagents separates CLI ownership from runtime target. A user-managed CLI can
 manage `$HOME` or any repository; a project-managed CLI is pinned by that
 repository. Repository targets produce the same managed files in either case.
 
+Commands that write or remove the managed runtime require a POSIX environment.
+
 ## Standalone repository
 
 Install the CLI once:
@@ -21,6 +23,28 @@ dotagents init -C /path/to/repo --for claude --for codex
 
 This creates the normal `Skillfile`, `.agents/` runtime, shared rules, and
 provider files. It does not add dotagents to `pyproject.toml` or `uv.lock`.
+
+Select language rules explicitly at initialization. Repeat `--language` for
+a polyglot repository:
+
+```bash
+dotagents init -C /path/to/repo --language rust --language python
+dotagents rules set -C /path/to/repo --language rust
+dotagents rules set -C /path/to/repo --clear
+```
+
+Supported languages are `python` and `rust`.
+New installs default to common rules. Use `init --language python` to include
+the Python guidance in a new install. `rules set` replaces the entire language
+selection and runs a full runtime sync. Like `dotagents sync`, it also applies
+pending `Skillfile` changes and refreshes managed files and provider configuration.
+Sync and update reuse the selection in `.agents/dotagents.lock`.
+Standalone Rust repositories use the same user-installed CLI.
+Existing installs from before language selection keep their Python rules when
+upgraded with `dotagents update`.
+
+Languages are recorded in lockfile format 4. Upgrade dotagents on CI and
+developer machines before adopting the new lockfile. Older CLIs cannot read it.
 
 Upgrade the user tool before refreshing a runtime:
 

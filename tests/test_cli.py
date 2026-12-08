@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -1295,3 +1297,227 @@ def test_providers_set_autonomy_command_rejects_unconfigured_provider(
 
   assert result.exit_code == 1
   assert "provider not configured: codex" in result.output
+
+
+def test_init_composes_requested_languages_in_order(tmp_path: Path) -> None:
+  (tmp_path / "Cargo.toml").touch()
+  (tmp_path / ".rules.local").write_text("Local guidance.\n", encoding="utf-8")
+  runner = CliRunner()
+
+  result = runner.invoke(
+    app,
+    [
+      "init",
+      "-C",
+      str(tmp_path),
+      "--for",
+      "codex",
+      "--for",
+      "gemini",
+      "--language",
+      "rust",
+      "--language",
+      "python",
+      "--language",
+      "rust",
+    ],
+  )
+
+  assert result.exit_code == 0, result.output
+  rules = (tmp_path / ".rules").read_text(encoding="utf-8")
+  assert rules.index("# Project Management") < rules.index("# Rust coding guidelines")
+  assert rules.index("cargo clippy") < rules.index("# Python coding guidelines")
+  assert rules.index("# Python coding guidelines") < rules.index("Local guidance.")
+  assert not (tmp_path / "pyproject.toml").exists()
+  assert (tmp_path / "AGENTS.md").readlink() == Path(".rules")
+  assert (tmp_path / "GEMINI.md").readlink() == Path(".rules")
+  assert (tmp_path / "Skillfile").read_text(encoding="utf-8") == "use dev\n"
+  assert read_lock(tmp_path / ".agents/dotagents.lock").languages == ("rust", "python")
+
+
+def test_init_with_rust_only_omits_python_workflow(tmp_path: Path) -> None:
+  result = CliRunner().invoke(app, ["init", "-C", str(tmp_path), "--language", "rust"])
+
+  assert result.exit_code == 0, result.output
+  rules = (tmp_path / ".rules").read_text(encoding="utf-8")
+  assert "cargo clippy" in rules
+  assert "# Python coding guidelines" not in rules
+  assert "uv run pytest" not in rules
+
+
+def test_init_without_language_uses_common_rules_even_with_manifests(tmp_path: Path) -> None:
+  (tmp_path / "Cargo.toml").touch()
+  result = CliRunner().invoke(app, ["init", "-C", str(tmp_path)])
+
+  assert result.exit_code == 0, result.output
+  assert "Rules sections: common -->" in (tmp_path / ".rules").read_text(encoding="utf-8")
+  assert read_lock(tmp_path / ".agents/dotagents.lock").languages == ()
+
+
+@pytest.mark.parametrize("language", ["../rust", "go", "typescript"])
+def test_init_rejects_unknown_language_before_writing(tmp_path: Path, language: str) -> None:
+  result = CliRunner().invoke(app, ["init", "-C", str(tmp_path), "--language", language])
+
+  assert result.exit_code == 1
+  assert "Supported languages: python, rust" in " ".join(result.output.split())
+  assert list(tmp_path.iterdir()) == []
+
+
+def test_init_language_dry_run_reports_selected_rules(tmp_path: Path) -> None:
+  result = CliRunner().invoke(app, ["init", "-C", str(tmp_path), "--language", "rust", "--dry-run"])
+
+  assert result.exit_code == 0, result.output
+  assert "rules sections: common, rust" in result.output
+  assert list(tmp_path.iterdir()) == []
+
+
+def test_locked_init_reuses_recorded_language_selection(tmp_path: Path) -> None:
+  runner = CliRunner()
+  args = ["init", "-C", str(tmp_path)]
+  result = runner.invoke(app, [*args, "--language", "rust"])
+  assert result.exit_code == 0, result.output
+
+  result = runner.invoke(app, [*args, "--locked", "--language", "python"])
+  assert result.exit_code == 1
+  assert "cannot combine --locked and --language" in result.output
+
+  result = runner.invoke(app, [*args, "--locked"])
+  assert result.exit_code == 0, result.output
+  assert read_lock(tmp_path / ".agents/dotagents.lock").languages == ("rust",)
+  assert "# Rust coding guidelines" in (tmp_path / ".rules").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+  ("flags", "message"),
+  [
+    ([], "specify --language or --clear"),
+    (["--clear", "--language", "rust"], "cannot combine --language and --clear"),
+  ],
+)
+def test_rules_set_requires_one_selection_option(
+  tmp_path: Path, flags: list[str], message: str
+) -> None:
+  result = CliRunner().invoke(app, ["rules", "set", "-C", str(tmp_path), *flags])
+
+  assert result.exit_code == 1
+  assert message in result.output
+
+
+def test_rules_set_replaces_then_clears_languages(tmp_path: Path) -> None:
+  runner = CliRunner()
+  result = runner.invoke(app, ["init", "-C", str(tmp_path), "--language", "rust"])
+  assert result.exit_code == 0, result.output
+  lock_path = tmp_path / ".agents/dotagents.lock"
+
+  args = ["rules", "set", "-C", str(tmp_path)]
+  result = runner.invoke(app, [*args, "--language", "python"])
+  assert result.exit_code == 0, result.output
+  assert read_lock(lock_path).languages == ("python",)
+  rules = (tmp_path / ".rules").read_text(encoding="utf-8")
+  assert "# Python coding guidelines" in rules
+  assert "# Rust coding guidelines" not in rules
+
+  result = runner.invoke(app, [*args, "--clear"])
+  assert result.exit_code == 0, result.output
+  for command in ("sync", "update", "init"):
+    result = runner.invoke(app, [command, "-C", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert read_lock(lock_path).languages == ()
+    assert "# Python coding guidelines" not in (tmp_path / ".rules").read_text(encoding="utf-8")
+
+
+def test_rules_set_applies_pending_skillfile_changes(tmp_path: Path) -> None:
+  runner = CliRunner()
+  result = runner.invoke(app, ["init", "-C", str(tmp_path), "--language", "rust"])
+  assert result.exit_code == 0, result.output
+  skill_path = tmp_path / ".agents/skills/prek-bootstrap/SKILL.md"
+  assert not skill_path.exists()
+  (tmp_path / "Skillfile").write_text("use dev\nskill prek-bootstrap\n", encoding="utf-8")
+
+  result = runner.invoke(app, ["rules", "set", "-C", str(tmp_path), "--language", "python"])
+
+  assert result.exit_code == 0, result.output
+  assert skill_path.is_file()
+  lock = read_lock(tmp_path / ".agents/dotagents.lock")
+  assert lock.skills is not None and "prek-bootstrap" in lock.skills
+  assert lock.languages == ("python",)
+
+
+def test_rules_set_dry_run_leaves_rules_and_selection_intact(tmp_path: Path) -> None:
+  runner = CliRunner()
+  result = runner.invoke(app, ["init", "-C", str(tmp_path), "--language", "rust"])
+  assert result.exit_code == 0, result.output
+  rules_path = tmp_path / ".rules"
+  lock_path = tmp_path / ".agents/dotagents.lock"
+  original_rules = rules_path.read_bytes()
+  original_lock = lock_path.read_bytes()
+
+  result = runner.invoke(
+    app, ["rules", "set", "-C", str(tmp_path), "--language", "python", "--dry-run"]
+  )
+
+  assert result.exit_code == 0, result.output
+  assert "rules sections: common, python" in result.output
+  assert rules_path.read_bytes() == original_rules
+  assert lock_path.read_bytes() == original_lock
+
+
+def test_rules_set_requires_initialized_runtime(tmp_path: Path) -> None:
+  result = CliRunner().invoke(app, ["rules", "set", "-C", str(tmp_path), "--language", "rust"])
+
+  assert result.exit_code == 1
+  assert "missing .agents/dotagents.lock" in result.output
+  assert not (tmp_path / ".rules").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+def test_init_rejects_named_pipe_as_local_rules(tmp_path: Path) -> None:
+  os.mkfifo(tmp_path / ".rules.local")
+
+  result = subprocess.run(
+    [sys.executable, "-m", "dotagents.cli", "init", "-C", str(tmp_path)],
+    capture_output=True,
+    text=True,
+    timeout=10,
+    check=False,
+  )
+
+  assert result.returncode == 1
+  assert "local rules must be a regular file" in result.stdout
+  assert not (tmp_path / ".rules").exists()
+
+
+@pytest.mark.parametrize("command", [("update",), ("sync", "--locked")])
+def test_legacy_python_migration_is_reported_once(tmp_path: Path, command: tuple[str, ...]) -> None:
+  runner = CliRunner()
+  result = runner.invoke(app, ["init", "-C", str(tmp_path)])
+  assert result.exit_code == 0, result.output
+  lock_path = tmp_path / ".agents/dotagents.lock"
+  legacy_lock = (
+    lock_path.read_text(encoding="utf-8")
+    .replace("lockfile_version = 4", "lockfile_version = 3")
+    .replace("languages = []\n", "")
+  )
+  lock_path.write_text(legacy_lock, encoding="utf-8")
+  args = [*command, "-C", str(tmp_path)]
+  notice = "Kept Python rules from the legacy install."
+
+  result = runner.invoke(app, [*args, "--dry-run"])
+  assert result.exit_code == 0, result.output
+  assert notice not in result.output
+  assert lock_path.read_text(encoding="utf-8") == legacy_lock
+
+  result = runner.invoke(app, args)
+  assert result.exit_code == 0, result.output
+  output = " ".join(result.output.split())
+  assert output.count(notice) == 1
+  assert "dotagents rules set --language <id>" in output
+  assert "dotagents rules set --clear" in output
+  assert "Run from the upgraded repository or target it with -C or --global." in output
+  lock = read_lock(lock_path)
+  assert lock.lockfile_version == 4
+  assert lock.languages == ("python",)
+
+  result = runner.invoke(app, args)
+  assert result.exit_code == 0, result.output
+  assert notice not in result.output

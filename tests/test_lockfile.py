@@ -1,4 +1,5 @@
 import os
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,9 +14,48 @@ from dotagents.lockfile import (
   backup_fingerprint,
   directory_fingerprint,
   read_lock,
+  replace_file_atomically,
   sha256_file,
   write_lock,
 )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX file modes")
+def test_write_lock_keeps_default_and_existing_file_modes(tmp_path: Path) -> None:
+  lock_path = tmp_path / "dotagents.lock"
+  control_path = tmp_path / "control"
+  control_path.touch()
+
+  write_lock(lock_path, "f" * 64, (), [], [], languages=())
+  assert stat.S_IMODE(lock_path.stat().st_mode) == stat.S_IMODE(control_path.stat().st_mode)
+
+  lock_path.chmod(0o640)
+  write_lock(lock_path, "f" * 64, (), [], [], languages=("rust",))
+  assert stat.S_IMODE(lock_path.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX file modes")
+def test_atomic_write_opens_private_staging_file(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  path = tmp_path / ".rules"
+  path.write_bytes(b"Original rules.\n")
+  path.chmod(0o600)
+  original_open = os.open
+  staging_modes: list[int] = []
+
+  def record_mode(name: str, flags: int, mode: int = 0o777) -> int:
+    descriptor = original_open(name, flags, mode)
+    if Path(name).name.startswith("..rules-"):
+      staging_modes.append(stat.S_IMODE(os.fstat(descriptor).st_mode))
+    return descriptor
+
+  monkeypatch.setattr(os, "open", record_mode)
+
+  replace_file_atomically(path, b"Updated rules.\n")
+
+  assert staging_modes == [0o600]
+  assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_write_and_read_lock_round_trips_assets(tmp_path: Path) -> None:
@@ -31,16 +71,18 @@ def test_write_and_read_lock_round_trips_assets(tmp_path: Path) -> None:
     assets,
     links,
     provider_autonomy={"claude": "scoped"},
+    languages=("python", "rust"),
     skills=("research",),
     skillfile_sha256="a" * 64,
     generated_at="2026-06-26T00:00:00+00:00",
   )
   runtime_lock = read_lock(lock_path)
 
-  assert runtime_lock.lockfile_version == 3
+  assert runtime_lock.lockfile_version == 4
   assert runtime_lock.manifest_sha256 == manifest_sha256
   assert runtime_lock.providers == ("claude", "copilot")
   assert runtime_lock.provider_autonomy == {"claude": "scoped"}
+  assert runtime_lock.languages == ("python", "rust")
   assert runtime_lock.skills == ("research",)
   assert runtime_lock.skillfile_sha256 == "a" * 64
   assert runtime_lock.generated_at == "2026-06-26T00:00:00+00:00"
@@ -71,6 +113,7 @@ def test_write_and_read_lock_round_trips_self_host_mode(tmp_path: Path) -> None:
     (),
     [],
     [],
+    languages=(),
     runtime_backup=".agents.bak",
     runtime_backup_fingerprint="directory:sha256:" + "a" * 64,
     self_host=True,
@@ -129,6 +172,7 @@ def test_write_and_read_lock_round_trips_backup_fingerprints(tmp_path: Path) -> 
     ("claude",),
     [],
     links,
+    languages=(),
     rules_backup=".rules.bak",
     rules_backup_fingerprint="sha256:" + "b" * 64,
   )
@@ -287,11 +331,11 @@ def test_directory_fingerprint_rejects_too_deep_nesting(
     ),
     (
       'lockfile_version = 0\nversion = "0.1.0"\nmanifest_sha256 = "abc"\nproviders = []\ngenerated_at = "now"\n',
-      "lockfile_version must be between 1 and 3",
+      "lockfile_version must be between 1 and 4",
     ),
     (
-      'lockfile_version = 4\nversion = "0.1.0"\nmanifest_sha256 = "abc"\nproviders = []\ngenerated_at = "now"\n',
-      "lockfile_version must be between 1 and 3",
+      'lockfile_version = 5\nversion = "0.1.0"\nmanifest_sha256 = "abc"\nproviders = []\ngenerated_at = "now"\n',
+      "lockfile_version must be between 1 and 4",
     ),
     (
       'lockfile_version = 2\nversion = "0.1.0"\nproviders = "claude"\ngenerated_at = "now"\n',
@@ -410,3 +454,23 @@ def test_sha256_file_hashes_file_content(tmp_path: Path) -> None:
   path.write_text("payload", encoding="utf-8")
 
   assert sha256_file(path) == "239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5"
+
+
+@pytest.mark.parametrize(
+  ("languages", "message"),
+  [
+    ("", "lockfile languages must be a string array"),
+    ('languages = ["rust", 1]\n', "lockfile languages must be a string array"),
+    ('languages = ["../rust"]\n', "unknown rules language"),
+  ],
+)
+def test_read_lock_rejects_invalid_languages(tmp_path: Path, languages: str, message: str) -> None:
+  lock_path = tmp_path / "dotagents.lock"
+  lock_path.write_text(
+    'lockfile_version = 4\nversion = "0.2.0"\nmanifest_sha256 = "abc"\n'
+    f'providers = []\ngenerated_at = "now"\n{languages}',
+    encoding="utf-8",
+  )
+
+  with pytest.raises(DotagentsError, match=message):
+    read_lock(lock_path)
