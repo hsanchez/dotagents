@@ -2,7 +2,11 @@ import json
 import os
 import shutil
 import tomllib
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 
 import pytest
 from helpers import make_lock_stale, make_manifest_stale, write_compiled_manifest
@@ -2971,6 +2975,87 @@ def test_failed_sync_preserves_rules_replaced_by_another_writer(
 
   assert rules_path.read_bytes() == b"Rules from another writer.\n"
   assert lock_path.read_bytes() == original_lock
+
+
+def test_overlapping_language_changes_serialize_through_lockfile_write(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  init_runtime(tmp_path, ("codex",), languages=("python",))
+  first_rules_written = Event()
+  release_first_writer = Event()
+  second_writer_started = Event()
+  original_replace = runtime_module.replace_file_atomically
+
+  def pause_after_writing_rust_rules(path: Path, content: bytes) -> os.stat_result:
+    written_file = original_replace(path, content)
+    if b"# Rust coding guidelines" in content:
+      first_rules_written.set()
+      if not release_first_writer.wait(timeout=10):
+        raise TimeoutError("test did not release the first writer")
+    return written_file
+
+  def clear_rules() -> OperationLog:
+    second_writer_started.set()
+    return set_rule_languages(tmp_path, ())
+
+  monkeypatch.setattr(runtime_module, "replace_file_atomically", pause_after_writing_rust_rules)
+
+  with ThreadPoolExecutor(max_workers=2) as pool:
+    first = pool.submit(set_rule_languages, tmp_path, ("rust",))
+    try:
+      assert first_rules_written.wait(timeout=5)
+      second = pool.submit(clear_rules)
+      assert second_writer_started.wait(timeout=5)
+      with pytest.raises(TimeoutError):
+        second.result(timeout=0.2)
+    finally:
+      release_first_writer.set()
+    first.result(timeout=5)
+    second.result(timeout=5)
+
+  assert read_lock(tmp_path / ".agents/dotagents.lock").languages == ()
+  assert "Rules sections: common -->" in (tmp_path / ".rules").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("command", [sync_existing, update_existing])
+def test_sync_can_preview_and_create_a_missing_target(
+  tmp_path: Path, command: Callable[..., OperationLog]
+) -> None:
+  root = tmp_path / "new" / "repo"
+
+  command(root, dry_run=True)
+  assert not root.parent.exists()
+
+  command(root)
+  assert (root / ".agents/dotagents.lock").is_file()
+
+
+def test_rules_set_uses_the_same_resolved_root_for_locking_and_writing(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  root = tmp_path / "original"
+  other = tmp_path / "other"
+  root.mkdir()
+  other.mkdir()
+  init_runtime(root, ("codex",))
+  init_runtime(other, ("codex",))
+  alias = tmp_path / "alias"
+  alias.symlink_to(root, target_is_directory=True)
+  acquire_lock = runtime_module._runtime_writer_lock
+
+  @contextmanager
+  def retarget_alias(locked_root: Path) -> Iterator[None]:
+    with acquire_lock(locked_root):
+      alias.unlink()
+      alias.symlink_to(other, target_is_directory=True)
+      yield
+
+  monkeypatch.setattr(runtime_module, "_runtime_writer_lock", retarget_alias)
+
+  set_rule_languages(alias, ("rust",))
+
+  assert read_lock(root / ".agents/dotagents.lock").languages == ("rust",)
+  assert read_lock(other / ".agents/dotagents.lock").languages == ()
 
 
 @pytest.mark.parametrize("existing_runtime", [False, True])

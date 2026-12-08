@@ -3,6 +3,7 @@
 import hashlib
 import os
 import stat
+import tempfile
 import tomllib
 import uuid
 from dataclasses import dataclass
@@ -287,29 +288,44 @@ def replace_file_atomically(path: Path, content: bytes) -> os.stat_result:
   Raises:
     OSError: if the temporary file cannot be written or installed.
   """
-  temporary_path = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
-  created = False
+  temporary_path: Path | None = None
   try:
-    with temporary_path.open("xb") as temporary_file:
-      created = True
+    final_mode = _replacement_mode(path)
+    with tempfile.NamedTemporaryFile(
+      "wb", dir=path.parent, prefix=f".{path.name}-", suffix=".tmp", delete=False
+    ) as temporary_file:
+      temporary_path = Path(temporary_file.name)
       temporary_file.write(content)
-    try:
-      previous_mode = path.stat(follow_symlinks=False).st_mode
-    except FileNotFoundError:
-      pass
-    else:
-      if stat.S_ISREG(previous_mode):
-        temporary_path.chmod(stat.S_IMODE(previous_mode))
+    temporary_path.chmod(final_mode)
     written_file = temporary_path.stat()
     temporary_path.replace(path)
     return written_file
   except OSError as exc:
-    if created:
+    if temporary_path is not None:
       try:
         temporary_path.unlink(missing_ok=True)
       except OSError as cleanup_exc:
         raise OSError(f"{exc}. Cannot remove {temporary_path}: {cleanup_exc}") from exc
     raise
+
+
+def _replacement_mode(path: Path) -> int:
+  try:
+    previous_mode = path.stat(follow_symlinks=False).st_mode
+  except FileNotFoundError:
+    pass
+  else:
+    if stat.S_ISREG(previous_mode):
+      return stat.S_IMODE(previous_mode)
+
+  # A separate empty probe measures the creation mode without changing the process umask.
+  probe = path.with_name(f".{path.name}-{uuid.uuid4().hex}.mode")
+  mode_file = probe.open("xb")
+  try:
+    with mode_file:
+      return stat.S_IMODE(os.fstat(mode_file.fileno()).st_mode)
+  finally:
+    probe.unlink()
 
 
 def _require_optional_nonempty_string(

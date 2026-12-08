@@ -8,9 +8,13 @@ import shutil
 import stat
 import tomllib
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial, wraps
+from inspect import signature
 from pathlib import Path
-from typing import Literal, cast
+from typing import Concatenate, Literal, cast
 
 import tomli_w
 
@@ -50,6 +54,13 @@ from dotagents.manifest import (
 )
 from dotagents.skillfile import REQUIRED_SKILLS, available_skills, resolve_skillfile, skillfile_path
 from dotagents.version import package_version
+
+try:
+  import fcntl
+except ImportError:
+  file_lock_module = None
+else:
+  file_lock_module = fcntl
 
 OPT_IN_SKILLS = frozenset({"prek-bootstrap", "review-saga", "saga"})
 BUILD_MANIFEST_DESTINATION = ".agents/build/manifest.json"
@@ -300,6 +311,47 @@ def configured_providers(repo_root: Path, manifest: Manifest) -> tuple[str, ...]
   return read_lock(lock_path).providers
 
 
+@contextmanager
+def _runtime_writer_lock(root: Path) -> Iterator[None]:
+  if file_lock_module is None:
+    raise DotagentsError("runtime writes require POSIX directory locking")
+  # The repo directory outlives the runtime directory, including self-host moves and uninstall.
+  try:
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+  except OSError as exc:
+    raise DotagentsError(f"cannot open runtime writer lock for {root}: {exc}") from exc
+  try:
+    try:
+      file_lock_module.flock(descriptor, file_lock_module.LOCK_EX)
+    except OSError as exc:
+      raise DotagentsError(f"cannot acquire runtime writer lock for {root}: {exc}") from exc
+    yield
+  finally:
+    os.close(descriptor)
+
+
+def _serialize_runtime_write[**Parameters](
+  operation: Callable[Concatenate[Path, Parameters], OperationLog],
+  *,
+  create_root: bool = False,
+) -> Callable[Concatenate[Path, Parameters], OperationLog]:
+  operation_signature = signature(operation)
+
+  @wraps(operation)
+  def run(repo_root: Path, *args: Parameters.args, **kwargs: Parameters.kwargs) -> OperationLog:
+    root = repo_root.resolve()
+    arguments = operation_signature.bind(root, *args, **kwargs).arguments
+    if arguments.get("dry_run", False):
+      return operation(root, *args, **kwargs)
+    if create_root and not root.exists() and not arguments.get("locked", False):
+      root.mkdir(parents=True, exist_ok=True)
+    with _runtime_writer_lock(root):
+      return operation(root, *args, **kwargs)
+
+  return run
+
+
+@partial(_serialize_runtime_write, create_root=True)
 def init_runtime(
   repo_root: Path,
   providers: tuple[str, ...],
@@ -359,6 +411,7 @@ def build_context_for_existing_runtime(
   return runtime_context, previous_lock
 
 
+@partial(_serialize_runtime_write, create_root=True)
 def sync_existing(repo_root: Path, dry_run: bool = False, locked: bool = False) -> OperationLog:
   runtime_context, runtime_lock = build_context_for_existing_runtime(repo_root)
   if runtime_lock is not None:
@@ -400,6 +453,7 @@ def validate_locked_runtime(runtime_context: RuntimeContext) -> RuntimeLock:
   return runtime_lock
 
 
+@partial(_serialize_runtime_write, create_root=True)
 def update_existing(repo_root: Path, dry_run: bool = False) -> OperationLog:
   runtime_context, previous_lock = build_context_for_existing_runtime(repo_root)
   previous_version = previous_lock.version if previous_lock else None
@@ -414,6 +468,7 @@ def update_existing(repo_root: Path, dry_run: bool = False) -> OperationLog:
   return operation_log
 
 
+@_serialize_runtime_write
 def uninstall_existing(repo_root: Path, dry_run: bool = False) -> OperationLog:
   root = repo_root.resolve()
   runtime_dir = root / ".agents"
@@ -474,6 +529,7 @@ def read_configured_runtime(repo_root: Path, lock_path: Path) -> tuple[RuntimeLo
   return current_lock, runtime_context
 
 
+@_serialize_runtime_write
 def set_rule_languages(
   repo_root: Path, languages: tuple[str, ...], dry_run: bool = False
 ) -> OperationLog:
@@ -488,6 +544,7 @@ def set_rule_languages(
   return sync_runtime(replace(runtime_context, languages=languages), dry_run=dry_run)
 
 
+@_serialize_runtime_write
 def add_provider(repo_root: Path, provider: str, dry_run: bool = False) -> OperationLog:
   root = repo_root.resolve()
   lock_path = root / ".agents" / "dotagents.lock"
@@ -506,6 +563,7 @@ def add_provider(repo_root: Path, provider: str, dry_run: bool = False) -> Opera
   )
 
 
+@_serialize_runtime_write
 def remove_provider(repo_root: Path, provider: str, dry_run: bool = False) -> OperationLog:
   root = repo_root.resolve()
   runtime_dir = root / ".agents"
@@ -587,6 +645,7 @@ def remove_provider(repo_root: Path, provider: str, dry_run: bool = False) -> Op
   return operation_log
 
 
+@_serialize_runtime_write
 def set_provider_autonomy(
   repo_root: Path, provider: str, level: str, dry_run: bool = False
 ) -> OperationLog:

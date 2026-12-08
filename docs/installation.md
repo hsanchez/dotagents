@@ -4,6 +4,8 @@ dotagents separates CLI ownership from runtime target. A user-managed CLI can
 manage `$HOME` or any repository; a project-managed CLI is pinned by that
 repository. Repository targets produce the same managed files in either case.
 
+Commands that write or remove the managed runtime require a POSIX environment.
+
 ## Standalone repository
 
 Install the CLI once:

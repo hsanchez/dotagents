@@ -14,6 +14,7 @@ from dotagents.lockfile import (
   backup_fingerprint,
   directory_fingerprint,
   read_lock,
+  replace_file_atomically,
   sha256_file,
   write_lock,
 )
@@ -31,6 +32,30 @@ def test_write_lock_keeps_default_and_existing_file_modes(tmp_path: Path) -> Non
   lock_path.chmod(0o640)
   write_lock(lock_path, "f" * 64, (), [], [], languages=("rust",))
   assert stat.S_IMODE(lock_path.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX file modes")
+def test_atomic_write_opens_private_staging_file(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  path = tmp_path / ".rules"
+  path.write_bytes(b"Original rules.\n")
+  path.chmod(0o600)
+  original_open = os.open
+  staging_modes: list[int] = []
+
+  def record_mode(name: str, flags: int, mode: int = 0o777) -> int:
+    descriptor = original_open(name, flags, mode)
+    if Path(name).name.startswith("..rules-"):
+      staging_modes.append(stat.S_IMODE(os.fstat(descriptor).st_mode))
+    return descriptor
+
+  monkeypatch.setattr(os, "open", record_mode)
+
+  replace_file_atomically(path, b"Updated rules.\n")
+
+  assert staging_modes == [0o600]
+  assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_write_and_read_lock_round_trips_assets(tmp_path: Path) -> None:
