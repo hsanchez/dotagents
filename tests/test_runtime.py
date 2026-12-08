@@ -42,6 +42,7 @@ from dotagents.runtime import (
   rollback_created_backups,
   runtime_destination,
   set_provider_autonomy,
+  set_rule_languages,
   sync_existing,
   sync_runtime,
   uninstall_existing,
@@ -1140,6 +1141,33 @@ def test_uninstall_restores_global_rules_backup(
 
   assert (tmp_path / ".rules").read_text(encoding="utf-8") == "human-owned rules\n"
   assert not (tmp_path / ".rules.bak").exists()
+
+
+@pytest.mark.parametrize("original_rules", [None, "Personal rules\n"])
+def test_global_language_change_preserves_only_original_rules(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original_rules: str | None
+) -> None:
+  monkeypatch.setenv("HOME", str(tmp_path))
+  rules_path = tmp_path / ".rules"
+  if original_rules is not None:
+    rules_path.write_text(original_rules, encoding="utf-8")
+  init_runtime(tmp_path, ("claude",))
+
+  preview = set_rule_languages(tmp_path, ("rust",), dry_run=True)
+  assert preview.planned_backups == []
+  set_rule_languages(tmp_path, ("rust",))
+  assert "# Rust coding guidelines" in rules_path.read_text(encoding="utf-8")
+  lock = read_lock(tmp_path / ".agents/dotagents.lock")
+
+  uninstall_existing(tmp_path)
+
+  assert not (tmp_path / ".rules.bak").exists()
+  if original_rules is None:
+    assert lock.rules_backup is None
+    assert not rules_path.exists()
+  else:
+    assert lock.rules_backup == ".rules.bak"
+    assert rules_path.read_text(encoding="utf-8") == original_rules
 
 
 def test_sync_preserves_rules_backup_across_unrelated_changes(
@@ -2887,3 +2915,109 @@ def test_provider_operations_preserve_rules_selection(tmp_path: Path) -> None:
   remove_provider(tmp_path, "claude")
   assert read_lock(lock_path).languages == ("python", "rust")
   assert rules_path.read_bytes() == original_rules
+
+
+def test_language_change_preserves_rules_when_link_update_fails(tmp_path: Path) -> None:
+  init_runtime(tmp_path, ("codex",), languages=("python",))
+  rules_path = tmp_path / ".rules"
+  lock_path = tmp_path / ".agents/dotagents.lock"
+  original_rules = rules_path.read_bytes()
+  original_lock = lock_path.read_bytes()
+  link = tmp_path / "AGENTS.md"
+  link.unlink()
+  link.write_text("Personal agent instructions.\n", encoding="utf-8")
+  (tmp_path / "AGENTS.md.bak").touch()
+
+  with pytest.raises(DotagentsError, match="backup already exists: AGENTS.md.bak"):
+    set_rule_languages(tmp_path, ("rust",))
+
+  assert rules_path.read_bytes() == original_rules
+  assert lock_path.read_bytes() == original_lock
+
+
+def test_invalid_rules_destination_does_not_install_provider_links(tmp_path: Path) -> None:
+  target = tmp_path / "personal.md"
+  target.touch()
+  (tmp_path / ".rules").symlink_to(target)
+
+  with pytest.raises(DotagentsError, match="refusing to replace symlink"):
+    init_runtime(tmp_path, ("codex",), languages=("rust",))
+
+  assert not (tmp_path / "AGENTS.md").is_symlink()
+  assert not (tmp_path / "CODEX.md").is_symlink()
+
+
+def test_failed_sync_preserves_rules_replaced_by_another_writer(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  init_runtime(tmp_path, ("codex",), languages=("python",))
+  rules_path = tmp_path / ".rules"
+  lock_path = tmp_path / ".agents/dotagents.lock"
+  original_lock = lock_path.read_bytes()
+  replacement_path = tmp_path / "new-rules"
+  replacement_path.write_bytes(b"Rules from another writer.\n")
+  original_replace = Path.replace
+
+  def fail_after_rules_are_replaced(path: Path, destination: Path) -> Path:
+    if destination == lock_path:
+      original_replace(replacement_path, rules_path)
+      raise OSError("simulated lockfile replacement failure")
+    return original_replace(path, destination)
+
+  monkeypatch.setattr(Path, "replace", fail_after_rules_are_replaced)
+
+  with pytest.raises(DotagentsError, match="rules changed after this sync wrote them"):
+    set_rule_languages(tmp_path, ("rust",))
+
+  assert rules_path.read_bytes() == b"Rules from another writer.\n"
+  assert lock_path.read_bytes() == original_lock
+
+
+@pytest.mark.parametrize("existing_runtime", [False, True])
+def test_failed_lockfile_replacement_rolls_back_rules(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_runtime: bool
+) -> None:
+  rules_path = tmp_path / ".rules"
+  lock_path = tmp_path / ".agents/dotagents.lock"
+  if existing_runtime:
+    init_runtime(tmp_path, ("codex",), languages=("python",))
+  original_rules = rules_path.read_bytes() if existing_runtime else None
+  original_lock = lock_path.read_bytes() if existing_runtime else None
+  original_replace = Path.replace
+
+  def fail_lockfile_replace(path: Path, destination: Path) -> Path:
+    if destination == lock_path:
+      raise OSError("simulated lockfile replacement failure")
+    return original_replace(path, destination)
+
+  monkeypatch.setattr(Path, "replace", fail_lockfile_replace)
+
+  with pytest.raises(DotagentsError, match="cannot write lockfile"):
+    init_runtime(tmp_path, ("codex",), languages=("rust",))
+
+  assert list(lock_path.parent.glob(".dotagents.lock-*.tmp")) == []
+  if existing_runtime:
+    assert rules_path.read_bytes() == original_rules
+    assert lock_path.read_bytes() == original_lock
+  else:
+    assert not rules_path.exists()
+    assert not lock_path.exists()
+
+
+def test_invalid_local_rules_are_rejected_before_applying_skillfile_changes(tmp_path: Path) -> None:
+  skillfile_path = tmp_path / "Skillfile"
+  skillfile_path.write_text("use dev\n", encoding="utf-8")
+  init_runtime(tmp_path, ("codex",), languages=("python",))
+  rules_path = tmp_path / ".rules"
+  lock_path = tmp_path / ".agents/dotagents.lock"
+  original_rules = rules_path.read_bytes()
+  original_lock = lock_path.read_bytes()
+  skillfile_path.write_text("use dev\nskill prek-bootstrap\n", encoding="utf-8")
+  (tmp_path / ".rules.local").mkdir()
+
+  with pytest.raises(DotagentsError, match="cannot read local rules file"):
+    set_rule_languages(tmp_path, ("rust",))
+
+  assert not (tmp_path / ".agents/skills/prek-bootstrap").exists()
+  assert rules_path.read_bytes() == original_rules
+  assert lock_path.read_bytes() == original_lock

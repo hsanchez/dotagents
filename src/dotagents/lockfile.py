@@ -2,7 +2,9 @@
 
 import hashlib
 import os
+import stat
 import tomllib
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -273,7 +275,41 @@ def write_lock(
       for link in links
     ],
   }
-  path.write_text(tomli_w.dumps(payload), encoding="utf-8")
+  try:
+    replace_file_atomically(path, tomli_w.dumps(payload).encode("utf-8"))
+  except OSError as exc:
+    raise DotagentsError(f"cannot write lockfile: {path}: {exc}") from exc
+
+
+def replace_file_atomically(path: Path, content: bytes) -> os.stat_result:
+  """Replace a file entry and return the identity of the newly written file.
+
+  Raises:
+    OSError: if the temporary file cannot be written or installed.
+  """
+  temporary_path = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
+  created = False
+  try:
+    with temporary_path.open("xb") as temporary_file:
+      created = True
+      temporary_file.write(content)
+    try:
+      previous_mode = path.stat(follow_symlinks=False).st_mode
+    except FileNotFoundError:
+      pass
+    else:
+      if stat.S_ISREG(previous_mode):
+        temporary_path.chmod(stat.S_IMODE(previous_mode))
+    written_file = temporary_path.stat()
+    temporary_path.replace(path)
+    return written_file
+  except OSError as exc:
+    if created:
+      try:
+        temporary_path.unlink(missing_ok=True)
+      except OSError as cleanup_exc:
+        raise OSError(f"{exc}. Cannot remove {temporary_path}: {cleanup_exc}") from exc
+    raise
 
 
 def _require_optional_nonempty_string(

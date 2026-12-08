@@ -36,6 +36,7 @@ from dotagents.lockfile import (
   backup_fingerprint,
   normalize_languages,
   read_lock,
+  replace_file_atomically,
   sha256_file,
   write_lock,
 )
@@ -81,9 +82,17 @@ class OperationLog:
   pending_removals: set[Path] = field(default_factory=set)
   planned_backups: list[tuple[Path, Path]] = field(default_factory=list)
   created_backups: list[tuple[Path, Path]] = field(default_factory=list)
+  replaced_rules: RulesReplacement | None = None
 
   def add(self, message: str) -> None:
     self.lines.append(message)
+
+
+@dataclass(frozen=True)
+class RulesReplacement:
+  path: Path
+  previous_content: bytes | None
+  written_file: os.stat_result
 
 
 @dataclass(frozen=True)
@@ -606,33 +615,36 @@ def set_provider_autonomy(
 
 
 def rollback_created_backups(repo_root: Path, operation_log: OperationLog) -> None:
-  """Undo backups created earlier in a failed `sync_runtime` call.
+  """Restore rules and undo backups created in a failed `sync_runtime` call.
 
-  This is deliberately narrow: it undoes backup renames only, not every mutation
-  `sync_runtime` may have performed before failing (asset copies, newly-created symlinks,
-  stale-entry removals, directory pruning). Those are safe to leave as-is because they're
-  each idempotent on retry — a copy re-copies identical content, an already-correct symlink
-  is a no-op via `already_linked`, a stale entry already removed is reported as missing and
-  treated as done (`remove_locked_link`). `sync_runtime` is not transactional as a whole;
-  this function closes the one gap that isn't self-healing on retry.
+  The previous lock still describes the rules and backups after a failed sync.
+  Asset and link reconciliation can be retried safely. A stranded backup
+  instead looks like an unrelated file and can block a retry.
 
-  Backups are that gap: `sync_runtime` mutates disk incrementally per entry but writes the
-  lockfile once, at the end, after every entry succeeds. Without this, a later entry failing
-  (e.g. a `.bak` naming collision unrelated to an earlier entry) would leave an earlier
-  entry's backup created on disk but never recorded in the lockfile — stranded as untracked
-  on retry, since the "don't adopt an unrecorded `.bak`" protection can't tell it apart from
-  a genuinely stray file.
-
-  Each restore moves the current `destination` aside (instead of unlinking it) before
-  renaming the backup into place, so a `backup.rename()` failure after the move — a
-  cross-device rename, a permission change, disk full — doesn't leave `destination` empty.
-  On failure the aside file is renamed back so `destination` ends up unchanged rather than
-  gone. Every backup is still attempted even if an earlier one fails.
+  Move each destination aside before restoring its backup so a failed rename
+  leaves a file to put back. Attempt every restore before reporting failures.
 
   Raises:
-    DotagentsError: if any backup could not be restored, after every backup was attempted.
+    DotagentsError: if any restore or rollback cleanup fails.
   """
   failures: list[str] = []
+  if operation_log.replaced_rules is not None:
+    replacement = operation_log.replaced_rules
+    try:
+      current_file = replacement.path.stat(follow_symlinks=False)
+      if (
+        not os.path.samestat(replacement.written_file, current_file)
+        or replacement.written_file.st_mtime_ns != current_file.st_mtime_ns
+      ):
+        raise OSError("rules changed after this sync wrote them")
+      if replacement.previous_content is None:
+        replacement.path.unlink()
+      else:
+        replace_file_atomically(replacement.path, replacement.previous_content)
+    except OSError as exc:
+      detail = f"rollback failed {relative(repo_root, replacement.path)}: {exc}"
+      operation_log.add(detail)
+      failures.append(detail)
   for destination, backup in reversed(operation_log.created_backups):
     if not backup.exists(follow_symlinks=False):
       continue
@@ -706,6 +718,7 @@ def _sync_runtime_body(
   locked_links: list[LockedLink] = []
   lock_path = runtime_context.runtime_dir / "dotagents.lock"
   previous_lock = read_lock(lock_path) if lock_path.exists() else None
+  rules_content = _compose_rules(runtime_context, operation_log)
   runtime_backup = prepare_runtime_backup(
     runtime_context.repo_root,
     runtime_context.runtime_dir,
@@ -774,7 +787,14 @@ def _sync_runtime_body(
     if previous_lock and previous_lock.rules_backup
     else None
   )
-  rules_backup = render_rules(runtime_context, operation_log, known_backup=rules_known_backup)
+  rules_backup = _write_rules(
+    runtime_context.repo_root,
+    rules_content,
+    operation_log,
+    backup_existing=runtime_context.is_global or runtime_context.self_host,
+    known_backup=rules_known_backup,
+    has_runtime=previous_lock is not None,
+  )
   locked_assets.extend(compiled_assets)
   log_compiled_assets(compiled_assets, operation_log)
   validate_locked_asset_destinations_unique(locked_assets)
@@ -1320,16 +1340,11 @@ def runtime_destination(runtime_dir: Path, entry: SyncEntry) -> Path:
   raise DotagentsError(f"unsupported manifest source root: {entry.source}")
 
 
-def render_rules(
-  runtime_context: RuntimeContext,
-  operation_log: OperationLog,
-  known_backup: BackupRecord | None = None,
-) -> BackupRecord | None:
-  """Write `.rules` and return the backup record from `write_text`, if any.
+def _compose_rules(runtime_context: RuntimeContext, operation_log: OperationLog) -> str:
+  """Render rules before sync begins mutating the runtime.
 
   Raises:
-    DotagentsError: if a rules file can't be read, or (via `write_text`)
-      if `.rules` is a symlink or a `.rules.bak` conflict already exists.
+    DotagentsError: if a rules input is invalid or cannot be read.
   """
   languages = runtime_context.languages
   sections = ", ".join(("common", *languages))
@@ -1349,14 +1364,7 @@ def render_rules(
   local_rules = _read_local_rules(runtime_context.repo_root / ".rules.local")
   if local_rules:
     chunks.extend(["<!-- Local repo rules from .rules.local -->", local_rules])
-  return write_text(
-    runtime_context.repo_root,
-    runtime_context.repo_root / ".rules",
-    "\n\n".join(chunks) + "\n",
-    operation_log,
-    backup_existing=runtime_context.is_global or runtime_context.self_host,
-    known_backup=known_backup,
-  )
+  return "\n\n".join(chunks) + "\n"
 
 
 def _read_local_rules(path: Path) -> str:
@@ -1649,13 +1657,14 @@ def create_backup(
   return backup_record
 
 
-def write_text(
+def _write_rules(
   repo_root: Path,
-  destination: Path,
   content: str,
   operation_log: OperationLog,
-  backup_existing: bool = False,
-  known_backup: BackupRecord | None = None,
+  *,
+  backup_existing: bool,
+  known_backup: BackupRecord | None,
+  has_runtime: bool,
 ) -> BackupRecord | None:
   """Return the backup record for `destination` if one was created or already tracked, else None.
 
@@ -1667,29 +1676,38 @@ def write_text(
     DotagentsError: if `destination` is a symlink, or if a `.bak` file already exists at the
       backup path (conflict must be resolved manually).
   """
-  backup = destination.parent / (destination.name + ".bak")
+  destination = repo_root / ".rules"
+  backup = repo_root / ".rules.bak"
   resolve_parent_within_root(repo_root, destination)
   known_backup = migrate_legacy_backup(repo_root, known_backup, backup)
   if destination.is_symlink():
     raise DotagentsError(
       f"refusing to replace symlink with managed file: {relative(repo_root, destination)}"
     )
-  if (
-    destination.exists()
-    and destination.is_file()
-    and destination.read_text(encoding="utf-8") == content
-  ):
+  previous_content = destination.read_bytes() if destination.is_file() else None
+  content_bytes = content.encode("utf-8")
+  if previous_content == content_bytes:
     operation_log.add(f"ok {relative(repo_root, destination)}")
     return known_backup
   backup_record = known_backup
   backup_rel = relative(repo_root, backup)
   already_tracked = known_backup is not None and known_backup.path == backup_rel
-  if backup_existing and destination.exists() and not already_tracked:
+  is_managed = (
+    has_runtime
+    and previous_content is not None
+    and previous_content.partition(b"\n")[0].rstrip(b"\r") == GENERATED_RULES_MARKER.encode("utf-8")
+  )
+  needs_backup = backup_existing and destination.exists() and not already_tracked and not is_managed
+  if needs_backup:
     backup_record = create_backup(repo_root, destination, backup, operation_log)
+  elif previous_content is None and destination.exists():
+    raise DotagentsError(f"expected regular rules file: {destination}")
   if operation_log.dry_run:
     operation_log.add(f"would write {relative(repo_root, destination)}")
     return backup_record
-  destination.write_text(content, encoding="utf-8")
+  written_file = replace_file_atomically(destination, content_bytes)
+  if not needs_backup:
+    operation_log.replaced_rules = RulesReplacement(destination, previous_content, written_file)
   operation_log.add(f"wrote {relative(repo_root, destination)}")
   return backup_record
 

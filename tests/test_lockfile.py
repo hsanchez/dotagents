@@ -1,4 +1,5 @@
 import os
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +17,20 @@ from dotagents.lockfile import (
   sha256_file,
   write_lock,
 )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX file modes")
+def test_write_lock_keeps_default_and_existing_file_modes(tmp_path: Path) -> None:
+  lock_path = tmp_path / "dotagents.lock"
+  control_path = tmp_path / "control"
+  control_path.touch()
+
+  write_lock(lock_path, "f" * 64, (), [], [], languages=())
+  assert stat.S_IMODE(lock_path.stat().st_mode) == stat.S_IMODE(control_path.stat().st_mode)
+
+  lock_path.chmod(0o640)
+  write_lock(lock_path, "f" * 64, (), [], [], languages=("rust",))
+  assert stat.S_IMODE(lock_path.stat().st_mode) == 0o640
 
 
 def test_write_and_read_lock_round_trips_assets(tmp_path: Path) -> None:
