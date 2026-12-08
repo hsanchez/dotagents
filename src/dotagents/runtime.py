@@ -5,9 +5,10 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tomllib
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -33,6 +34,7 @@ from dotagents.lockfile import (
   LockedLink,
   RuntimeLock,
   backup_fingerprint,
+  normalize_languages,
   read_lock,
   sha256_file,
   write_lock,
@@ -52,6 +54,8 @@ OPT_IN_SKILLS = frozenset({"prek-bootstrap", "review-saga", "saga"})
 BUILD_MANIFEST_DESTINATION = ".agents/build/manifest.json"
 CAPABILITY_INDEX_SCHEMA_VERSION = 1
 WOULD_BACK_UP_PREFIX = "would back up "
+# Older generated files carry this exact ownership marker.
+GENERATED_RULES_MARKER = "<!-- Shared agent rules from dotagents package rules/rules.md -->"
 CapabilityStatus = Literal["ok", "stale", "missing", "invalid"]
 
 # The (provider, source) pairs whose base file gets the resolved autonomy-level permission
@@ -105,6 +109,7 @@ class RuntimeContext:
   providers: tuple[str, ...]
   autonomy: dict[str, str]
   skills: tuple[str, ...]
+  languages: tuple[str, ...]
   is_global: bool
   self_host: bool
 
@@ -239,7 +244,7 @@ def build_context(
   repo_root: Path,
   requested_providers: tuple[str, ...] = (),
   self_host: bool = False,
-  requested_autonomy: dict[str, str] | None = None,
+  requested_languages: tuple[str, ...] | None = None,
 ) -> RuntimeContext:
   root = repo_root.resolve()
   assets = asset_root()
@@ -250,11 +255,17 @@ def build_context(
       "dotagents source checkout requires the maintainer-only --self-host option"
     )
   manifest = load_manifest(assets)
-  configured = requested_providers or configured_providers(root, manifest)
+  lock_path = root / ".agents" / "dotagents.lock"
+  lock = read_lock(lock_path) if lock_path.exists() else None
+  configured = requested_providers or (lock.providers if lock else manifest.default_providers)
   providers = selected_providers(manifest, configured)
-  autonomy = configured_autonomy(root, providers)
-  if requested_autonomy:
-    autonomy = {**autonomy, **requested_autonomy}
+  recorded_autonomy = lock.provider_autonomy if lock else {}
+  autonomy = {
+    provider: recorded_autonomy.get(provider, DEFAULT_AUTONOMY_LEVEL) for provider in providers
+  }
+  languages = lock.languages if lock else ()
+  if requested_languages is not None:
+    languages = normalize_languages(requested_languages)
   selected_skills = (
     resolve_skillfile(root, assets) if (root / "Skillfile").exists() else default_skills(assets)
   )
@@ -267,6 +278,7 @@ def build_context(
     providers=providers,
     autonomy=autonomy,
     skills=skills,
+    languages=languages,
     is_global=is_global_root(root),
     self_host=self_host,
   )
@@ -279,20 +291,19 @@ def configured_providers(repo_root: Path, manifest: Manifest) -> tuple[str, ...]
   return read_lock(lock_path).providers
 
 
-def configured_autonomy(repo_root: Path, providers: tuple[str, ...]) -> dict[str, str]:
-  lock_path = repo_root / ".agents" / "dotagents.lock"
-  recorded = read_lock(lock_path).provider_autonomy if lock_path.exists() else {}
-  return {provider: recorded.get(provider, DEFAULT_AUTONOMY_LEVEL) for provider in providers}
-
-
 def init_runtime(
   repo_root: Path,
   providers: tuple[str, ...],
   dry_run: bool = False,
   locked: bool = False,
   self_host: bool = False,
+  languages: tuple[str, ...] | None = None,
 ) -> OperationLog:
-  runtime_context = build_context(repo_root, providers, self_host=self_host)
+  if locked and languages is not None:
+    raise DotagentsError("cannot combine --locked and --language")
+  runtime_context = build_context(
+    repo_root, providers, self_host=self_host, requested_languages=languages
+  )
   if locked:
     validate_locked_runtime(runtime_context)
   return sync_runtime(runtime_context, dry_run=dry_run, locked=locked)
@@ -439,9 +450,7 @@ def uninstall_existing(repo_root: Path, dry_run: bool = False) -> OperationLog:
   return operation_log
 
 
-def read_provider_operation_state(
-  repo_root: Path, lock_path: Path
-) -> tuple[RuntimeLock, RuntimeContext]:
+def read_configured_runtime(repo_root: Path, lock_path: Path) -> tuple[RuntimeLock, RuntimeContext]:
   current_lock = read_lock(lock_path)
   drift = version_drift(current_lock)
   if drift:
@@ -456,6 +465,20 @@ def read_provider_operation_state(
   return current_lock, runtime_context
 
 
+def set_rule_languages(
+  repo_root: Path, languages: tuple[str, ...], dry_run: bool = False
+) -> OperationLog:
+  languages = normalize_languages(languages)
+  root = repo_root.resolve()
+  lock_path = root / ".agents" / "dotagents.lock"
+  if not lock_path.exists():
+    raise DotagentsError(
+      f"cannot set rules languages: missing .agents/dotagents.lock. Run: {invocation_guidance('init')}"
+    )
+  _, runtime_context = read_configured_runtime(root, lock_path)
+  return sync_runtime(replace(runtime_context, languages=languages), dry_run=dry_run)
+
+
 def add_provider(repo_root: Path, provider: str, dry_run: bool = False) -> OperationLog:
   root = repo_root.resolve()
   lock_path = root / ".agents" / "dotagents.lock"
@@ -463,7 +486,7 @@ def add_provider(repo_root: Path, provider: str, dry_run: bool = False) -> Opera
     raise DotagentsError(
       f"cannot add provider: missing .agents/dotagents.lock. Run: {invocation_guidance('init')}"
     )
-  current_lock, _ = read_provider_operation_state(root, lock_path)
+  current_lock, _ = read_configured_runtime(root, lock_path)
   if provider in current_lock.providers:
     operation_log = OperationLog(dry_run=dry_run)
     operation_log.add(f"provider already configured: {provider}")
@@ -481,7 +504,7 @@ def remove_provider(repo_root: Path, provider: str, dry_run: bool = False) -> Op
   if not lock_path.exists():
     raise DotagentsError("cannot remove provider: missing .agents/dotagents.lock")
 
-  current_lock, runtime_context = read_provider_operation_state(root, lock_path)
+  current_lock, runtime_context = read_configured_runtime(root, lock_path)
   if provider not in current_lock.providers:
     raise DotagentsError(f"provider not configured: {provider}")
 
@@ -538,6 +561,7 @@ def remove_provider(repo_root: Path, provider: str, dry_run: bool = False) -> Op
       remaining_assets,
       remaining_links,
       provider_autonomy=remaining_autonomy,
+      languages=current_lock.languages,
       skills=current_lock.skills,
       skillfile_sha256=current_lock.skillfile_sha256,
       rules_backup=rules_backup_record.path if rules_backup_record else None,
@@ -546,6 +570,7 @@ def remove_provider(repo_root: Path, provider: str, dry_run: bool = False) -> Op
       runtime_backup_fingerprint=current_lock.runtime_backup_fingerprint,
       self_host=current_lock.self_host,
     )
+    _log_legacy_language_migration(operation_log, current_lock, current_lock.languages)
     operation_log.add(f"removed provider: {provider}")
   else:
     operation_log.add(f"would remove provider: {provider}")
@@ -562,7 +587,7 @@ def set_provider_autonomy(
     raise DotagentsError(
       f"cannot set autonomy: missing .agents/dotagents.lock. Run: {invocation_guidance('init')}"
     )
-  current_lock, _ = read_provider_operation_state(root, lock_path)
+  current_lock, runtime_context = read_configured_runtime(root, lock_path)
   if provider not in current_lock.providers:
     raise DotagentsError(f"provider not configured: {provider}")
   if level not in AUTONOMY_LEVELS:
@@ -576,15 +601,8 @@ def set_provider_autonomy(
     operation_log = OperationLog(dry_run=dry_run)
     operation_log.add(f"autonomy already set: {provider}={level}")
     return operation_log
-  return sync_runtime(
-    build_context(
-      root,
-      current_lock.providers,
-      self_host=current_lock.self_host,
-      requested_autonomy={provider: level},
-    ),
-    dry_run=dry_run,
-  )
+  autonomy = {**runtime_context.autonomy, provider: level}
+  return sync_runtime(replace(runtime_context, autonomy=autonomy), dry_run=dry_run)
 
 
 def rollback_created_backups(repo_root: Path, operation_log: OperationLog) -> None:
@@ -824,6 +842,7 @@ def _sync_runtime_body(
       unique_locked_assets(locked_assets),
       unique_locked_links(locked_links),
       provider_autonomy=runtime_context.autonomy,
+      languages=runtime_context.languages,
       skills=runtime_context.skills,
       skillfile_sha256=compute_skillfile_sha256(runtime_context.repo_root),
       generated_at=generated_at,
@@ -834,6 +853,22 @@ def _sync_runtime_body(
       self_host=runtime_context.self_host,
     )
     operation_log.add("wrote .agents/dotagents.lock")
+    _log_legacy_language_migration(operation_log, previous_lock, runtime_context.languages)
+
+
+def _log_legacy_language_migration(
+  operation_log: OperationLog, previous_lock: RuntimeLock | None, languages: tuple[str, ...]
+) -> None:
+  if (
+    previous_lock is not None
+    and previous_lock.used_legacy_python_default
+    and languages == previous_lock.languages
+  ):
+    operation_log.add(
+      "Kept Python rules from the legacy install. "
+      "Change them with dotagents rules set --language <id> or dotagents rules set --clear. "
+      "Run from the upgraded repository or target it with -C or --global."
+    )
 
 
 def compiled_lock_entries(repo_root: Path, previous_lock: RuntimeLock | None) -> list[LockedAsset]:
@@ -1293,34 +1328,58 @@ def render_rules(
   """Write `.rules` and return the backup record from `write_text`, if any.
 
   Raises:
-    DotagentsError: if the bundled `rules/rules.md` can't be read, or (via `write_text`)
+    DotagentsError: if a rules file can't be read, or (via `write_text`)
       if `.rules` is a symlink or a `.rules.bak` conflict already exists.
   """
-  shared_rules = runtime_context.asset_root / "rules" / "rules.md"
-  try:
-    shared = shared_rules.read_text(encoding="utf-8").rstrip()
-  except OSError as exc:
-    raise DotagentsError(f"cannot read bundled rules file: {shared_rules}") from exc
-  chunks = ["<!-- Shared agent rules from dotagents package rules/rules.md -->", "", shared]
-  local = runtime_context.repo_root / ".rules.local"
-  if local.exists():
-    chunks.extend(
-      [
-        "",
-        "",
-        "<!-- Local repo rules from .rules.local -->",
-        "",
-        local.read_text(encoding="utf-8").rstrip(),
-      ]
-    )
+  languages = runtime_context.languages
+  sections = ", ".join(("common", *languages))
+  chunks = [GENERATED_RULES_MARKER, f"<!-- Rules sections: {sections} -->"]
+  scope = "Common instructions apply throughout this repository."
+  if languages:
+    scope += " Apply each language section when working in that language."
+  chunks.append(scope)
+  for name in ("rules", *languages):
+    path = runtime_context.asset_root / "rules" / f"{name}.md"
+    try:
+      chunks.append(path.read_text(encoding="utf-8").rstrip())
+    except (OSError, UnicodeError) as exc:
+      raise DotagentsError(f"cannot read bundled rules file: {path}") from exc
+  if operation_log.dry_run:
+    operation_log.add(f"rules sections: {sections}")
+  local_rules = _read_local_rules(runtime_context.repo_root / ".rules.local")
+  if local_rules:
+    chunks.extend(["<!-- Local repo rules from .rules.local -->", local_rules])
   return write_text(
     runtime_context.repo_root,
     runtime_context.repo_root / ".rules",
-    "\n".join(chunks) + "\n",
+    "\n\n".join(chunks) + "\n",
     operation_log,
     backup_existing=runtime_context.is_global or runtime_context.self_host,
     known_backup=known_backup,
   )
+
+
+def _read_local_rules(path: Path) -> str:
+  """Read optional local rules from a regular file.
+
+  Raises:
+    DotagentsError: if the path is a symlink, is not a regular file, or cannot be read.
+  """
+  if path.is_symlink():
+    raise DotagentsError(f"refusing to read symlinked local rules file: {path}")
+  # Reject symlink substitution and avoid blocking on a pipe before checking its type.
+  open_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+  try:
+    with open(
+      path, encoding="utf-8", opener=lambda name, flags: os.open(name, flags | open_flags)
+    ) as local_file:
+      if not stat.S_ISREG(os.fstat(local_file.fileno()).st_mode):
+        raise DotagentsError(f"local rules must be a regular file: {path}")
+      return local_file.read().rstrip()
+  except FileNotFoundError:
+    return ""
+  except (OSError, UnicodeError) as exc:
+    raise DotagentsError(f"cannot read local rules file: {path}") from exc
 
 
 def lock_entries(
@@ -1954,7 +2013,7 @@ def remove_generated_rules(
   except OSError:
     operation_log.add(f"skip unreadable {display}; remove manually after verifying")
     return
-  if "<!-- Shared agent rules from dotagents package rules/rules.md -->" not in content:
+  if GENERATED_RULES_MARKER not in content:
     operation_log.add(f"skip user-owned {display}; remove manually after verifying")
     return
 

@@ -31,16 +31,18 @@ def test_write_and_read_lock_round_trips_assets(tmp_path: Path) -> None:
     assets,
     links,
     provider_autonomy={"claude": "scoped"},
+    languages=("python", "rust"),
     skills=("research",),
     skillfile_sha256="a" * 64,
     generated_at="2026-06-26T00:00:00+00:00",
   )
   runtime_lock = read_lock(lock_path)
 
-  assert runtime_lock.lockfile_version == 3
+  assert runtime_lock.lockfile_version == 4
   assert runtime_lock.manifest_sha256 == manifest_sha256
   assert runtime_lock.providers == ("claude", "copilot")
   assert runtime_lock.provider_autonomy == {"claude": "scoped"}
+  assert runtime_lock.languages == ("python", "rust")
   assert runtime_lock.skills == ("research",)
   assert runtime_lock.skillfile_sha256 == "a" * 64
   assert runtime_lock.generated_at == "2026-06-26T00:00:00+00:00"
@@ -71,6 +73,7 @@ def test_write_and_read_lock_round_trips_self_host_mode(tmp_path: Path) -> None:
     (),
     [],
     [],
+    languages=(),
     runtime_backup=".agents.bak",
     runtime_backup_fingerprint="directory:sha256:" + "a" * 64,
     self_host=True,
@@ -129,6 +132,7 @@ def test_write_and_read_lock_round_trips_backup_fingerprints(tmp_path: Path) -> 
     ("claude",),
     [],
     links,
+    languages=(),
     rules_backup=".rules.bak",
     rules_backup_fingerprint="sha256:" + "b" * 64,
   )
@@ -287,11 +291,11 @@ def test_directory_fingerprint_rejects_too_deep_nesting(
     ),
     (
       'lockfile_version = 0\nversion = "0.1.0"\nmanifest_sha256 = "abc"\nproviders = []\ngenerated_at = "now"\n',
-      "lockfile_version must be between 1 and 3",
+      "lockfile_version must be between 1 and 4",
     ),
     (
-      'lockfile_version = 4\nversion = "0.1.0"\nmanifest_sha256 = "abc"\nproviders = []\ngenerated_at = "now"\n',
-      "lockfile_version must be between 1 and 3",
+      'lockfile_version = 5\nversion = "0.1.0"\nmanifest_sha256 = "abc"\nproviders = []\ngenerated_at = "now"\n',
+      "lockfile_version must be between 1 and 4",
     ),
     (
       'lockfile_version = 2\nversion = "0.1.0"\nproviders = "claude"\ngenerated_at = "now"\n',
@@ -410,3 +414,23 @@ def test_sha256_file_hashes_file_content(tmp_path: Path) -> None:
   path.write_text("payload", encoding="utf-8")
 
   assert sha256_file(path) == "239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5"
+
+
+@pytest.mark.parametrize(
+  ("languages", "message"),
+  [
+    ("", "lockfile languages must be a string array"),
+    ('languages = ["rust", 1]\n', "lockfile languages must be a string array"),
+    ('languages = ["../rust"]\n', "unknown rules language"),
+  ],
+)
+def test_read_lock_rejects_invalid_languages(tmp_path: Path, languages: str, message: str) -> None:
+  lock_path = tmp_path / "dotagents.lock"
+  lock_path.write_text(
+    'lockfile_version = 4\nversion = "0.2.0"\nmanifest_sha256 = "abc"\n'
+    f'providers = []\ngenerated_at = "now"\n{languages}',
+    encoding="utf-8",
+  )
+
+  with pytest.raises(DotagentsError, match=message):
+    read_lock(lock_path)

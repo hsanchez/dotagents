@@ -63,6 +63,10 @@ Run those commands as `uv run dotagents ...` when dotagents is a project
 development dependency. Add `--global` to target the user-level runtime, or
 `-C /path/to/repo` to target another repository.
 
+To include language-specific rules, pass `--language` once per language,
+for example `dotagents init --language rust --language python`.
+A user-installed CLI can initialize a standalone Rust repository directly. See [language selection and upgrades](docs/installation.md#standalone-repository).
+
 The result is a generated runtime and provider-facing configuration:
 
 ```text
@@ -146,7 +150,8 @@ dotagents discover --json
 ```
 
 `.rules.local` extends generated rules with repository-specific guidance and
-is preserved during uninstall.
+is preserved during uninstall. Put the guidance in a regular file.
+Dotagents rejects symlinks and special files such as named pipes.
 
 ## Supported providers
 

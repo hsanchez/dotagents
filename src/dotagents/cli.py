@@ -24,7 +24,7 @@ from dotagents.compiler import (
 )
 from dotagents.doctor import doctor as run_doctor
 from dotagents.errors import DotagentsError, invocation_guidance
-from dotagents.lockfile import AUTONOMY_LEVELS, read_lock
+from dotagents.lockfile import AUTONOMY_LEVELS, RULE_LANGUAGES, normalize_languages, read_lock
 from dotagents.manifest import load_manifest, selected_providers
 from dotagents.runtime import (
   CompiledGroupStatus,
@@ -40,6 +40,7 @@ from dotagents.runtime import (
   relative,
   remove_provider,
   set_provider_autonomy,
+  set_rule_languages,
   sync_existing,
   uninstall_existing,
   update_existing,
@@ -55,9 +56,11 @@ from dotagents.version import package_version
 
 app = typer.Typer(no_args_is_help=True)
 providers_app = typer.Typer(no_args_is_help=True)
+rules_app = typer.Typer(no_args_is_help=True)
 compile_app = typer.Typer(no_args_is_help=True)
 compile_skill_app = typer.Typer(no_args_is_help=True)
 app.add_typer(providers_app, name="providers", help="Add or remove configured providers.")
+app.add_typer(rules_app, name="rules", help="Configure language-specific rules.")
 app.add_typer(compile_app, name="compile", help="Compile agentic environment artifacts.")
 compile_app.add_typer(compile_skill_app, name="skill", help="Compile skills from external sources.")
 console = Console()
@@ -66,6 +69,12 @@ DEFAULT_PRESET = "dev"
 ProviderOption = Annotated[
   list[str] | None,
   typer.Option("--for", help="Provider to configure. Repeat for multiple providers."),
+]
+LanguageOption = Annotated[
+  list[str] | None,
+  typer.Option(
+    "--language", help=f"Rules language. Choices: {', '.join(RULE_LANGUAGES)}. Repeatable."
+  ),
 ]
 MetadataOption = Annotated[
   Path | None,
@@ -202,6 +211,7 @@ def init(
   global_scope: GlobalOption = False,
   assume_yes: YesOption = False,
   self_host: SelfHostOption = False,
+  languages: LanguageOption = None,
 ) -> None:
   """Initialize the managed .agents runtime."""
   repo_root = _resolve_root_or_exit(root, global_scope)
@@ -211,6 +221,9 @@ def init(
       raise DotagentsError("preset selection requires --with")
     if locked and with_skills:
       raise DotagentsError("cannot combine --locked and --with")
+    if locked and languages:
+      raise DotagentsError("cannot combine --locked and --language")
+    selected_languages = normalize_languages(tuple(languages)) if languages else None
     missing_skillfile = not skillfile_path(repo_root).exists()
     should_select = with_skills or (not locked and not dry_run and missing_skillfile)
     if should_select and dry_run:
@@ -223,7 +236,9 @@ def init(
       write_preset_skillfile(repo_root, asset_root(), DEFAULT_PRESET)
     resolved_providers = tuple(providers or ())
     if not dry_run and is_global_root(repo_root):
-      preview = init_runtime(repo_root, resolved_providers, dry_run=True, locked=locked)
+      preview = init_runtime(
+        repo_root, resolved_providers, dry_run=True, locked=locked, languages=selected_languages
+      )
       _confirm_global_replacements(repo_root, preview, assume_yes)
     operation_log = init_runtime(
       repo_root,
@@ -231,6 +246,7 @@ def init(
       dry_run=dry_run,
       locked=locked,
       self_host=self_host,
+      languages=selected_languages,
     )
   except DotagentsError as exc:
     _exit_with_error(exc)
@@ -523,6 +539,33 @@ def print_compile_statuses(statuses: tuple[CompiledGroupStatus, ...]) -> None:
 
 def bundled_skill_names() -> set[str]:
   return set(available_skills(asset_root()))
+
+
+@rules_app.command("set")
+def rules_set(
+  languages: LanguageOption = None,
+  clear: bool = typer.Option(False, "--clear", help="Keep only the common rules."),
+  dry_run: bool = typer.Option(False, "--dry-run", help="Show planned changes without writing."),
+  root: RootOption = None,
+  global_scope: GlobalOption = False,
+  assume_yes: YesOption = False,
+) -> None:
+  """Replace the rules language selection and run a full runtime sync."""
+  repo_root = _resolve_root_or_exit(root, global_scope)
+  try:
+    _validate_existing_source_mode(repo_root)
+    if clear and languages:
+      raise DotagentsError("cannot combine --language and --clear")
+    if not clear and not languages:
+      raise DotagentsError("specify --language or --clear")
+    selected_languages = tuple(languages or ())
+    if not dry_run and is_global_root(repo_root):
+      preview = set_rule_languages(repo_root, selected_languages, dry_run=True)
+      _confirm_global_replacements(repo_root, preview, assume_yes)
+    operation_log = set_rule_languages(repo_root, selected_languages, dry_run=dry_run)
+  except DotagentsError as exc:
+    _exit_with_error(exc)
+  _finish(operation_log, dry_run, "Updated rules languages.")
 
 
 @providers_app.command("add")

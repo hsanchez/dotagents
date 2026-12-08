@@ -31,15 +31,27 @@ from dotagents.version import package_version
 # gate: a lockfile missing the field simply has no recorded level for any provider, and
 # runtime.py treats that the same as an explicit empty mapping (every provider resolves to
 # DEFAULT_AUTONOMY_LEVEL) — so version-2 lockfiles remain fully readable with no migration step.
-SUPPORTED_LOCKFILE_VERSION = 3
+# Version 4 records the selected rules languages. Older installs used Python.
+SUPPORTED_LOCKFILE_VERSION = 4
 MIN_READABLE_LOCKFILE_VERSION = 1
 FINGERPRINT_REQUIRED_SINCE_VERSION = 2
+LANGUAGES_REQUIRED_SINCE_VERSION = 4
 
 # The permission-compiler autonomy levels a provider can be set to (L0-L2 of the
 # agentic-autonomy-levels framing). Levels 3-5 are not permission settings and are handled by
 # skill/preset selection instead — see docs/decisions/007-per-provider-autonomy-levels.md.
 AUTONOMY_LEVELS = ("assist", "supervised", "scoped")
 DEFAULT_AUTONOMY_LEVEL = "supervised"
+RULE_LANGUAGES = ("python", "rust")
+
+
+def normalize_languages(languages: tuple[str, ...]) -> tuple[str, ...]:
+  for language in languages:
+    if language not in RULE_LANGUAGES:
+      raise DotagentsError(
+        f"unknown rules language: {language}. Supported languages: {', '.join(RULE_LANGUAGES)}"
+      )
+  return tuple(dict.fromkeys(languages))
 
 
 @dataclass(frozen=True)
@@ -65,6 +77,8 @@ class RuntimeLock:
   manifest_sha256: str
   providers: tuple[str, ...]
   provider_autonomy: dict[str, str]
+  languages: tuple[str, ...]
+  used_legacy_python_default: bool
   skills: tuple[str, ...] | None
   skillfile_sha256: str | None
   generated_at: str
@@ -217,6 +231,8 @@ def write_lock(
   runtime_backup: str | None = None,
   runtime_backup_fingerprint: str | None = None,
   self_host: bool = False,
+  *,
+  languages: tuple[str, ...],
 ) -> None:
   payload = {
     "lockfile_version": SUPPORTED_LOCKFILE_VERSION,
@@ -224,6 +240,7 @@ def write_lock(
     "package": "dotagents",
     "manifest_sha256": manifest_sha256,
     "providers": list(providers),
+    "languages": list(normalize_languages(languages)),
     "provider_autonomy": dict(sorted((provider_autonomy or {}).items())),
     **({"skills": list(skills)} if skills is not None else {}),
     **({"skillfile_sha256": skillfile_sha256} if skillfile_sha256 is not None else {}),
@@ -319,6 +336,15 @@ def read_lock(path: Path) -> RuntimeLock:
       f"lockfile_version must be between {MIN_READABLE_LOCKFILE_VERSION} and "
       f"{SUPPORTED_LOCKFILE_VERSION}; run: {invocation_guidance('update')}"
     )
+  used_legacy_python_default = (
+    lockfile_version < LANGUAGES_REQUIRED_SINCE_VERSION and "languages" not in data
+  )
+  raw_languages = ["python"] if used_legacy_python_default else data.get("languages")
+  if not isinstance(raw_languages, list) or not all(
+    isinstance(language, str) for language in raw_languages
+  ):
+    raise DotagentsError("lockfile languages must be a string array")
+  languages = normalize_languages(tuple(raw_languages))
   requires_backup_fingerprint = lockfile_version >= FINGERPRINT_REQUIRED_SINCE_VERSION
 
   assets: list[LockedAsset] = []
@@ -422,6 +448,8 @@ def read_lock(path: Path) -> RuntimeLock:
     manifest_sha256=manifest_sha256,
     providers=tuple(providers),
     provider_autonomy=provider_autonomy,
+    languages=languages,
+    used_legacy_python_default=used_legacy_python_default,
     skills=tuple(raw_skills) if raw_skills is not None else None,
     skillfile_sha256=skillfile_sha256,
     generated_at=generated_at,

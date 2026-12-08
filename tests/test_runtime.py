@@ -977,6 +977,32 @@ def test_rules_local_is_composed_into_generated_rules(
   assert "Use project-specific guidance." in rules
 
 
+@pytest.mark.parametrize("command", ["init", "sync", "update"])
+def test_runtime_rejects_symlinked_local_rules(tmp_path: Path, command: str) -> None:
+  repo_root = tmp_path / "repo"
+  repo_root.mkdir()
+  external_file = tmp_path / "outside.md"
+  external_file.write_text("Outside the repository.\n", encoding="utf-8")
+  rules_path = repo_root / ".rules"
+  if command != "init":
+    init_runtime(repo_root, ("claude",))
+  original_rules = rules_path.read_bytes() if rules_path.exists() else None
+  (repo_root / ".rules.local").symlink_to(external_file)
+
+  with pytest.raises(DotagentsError, match="symlinked local rules file"):
+    if command == "init":
+      init_runtime(repo_root, ("claude",))
+    elif command == "sync":
+      sync_existing(repo_root)
+    else:
+      update_existing(repo_root)
+
+  if original_rules is None:
+    assert not rules_path.exists()
+  else:
+    assert rules_path.read_bytes() == original_rules
+
+
 def test_init_backs_up_existing_non_symlink_and_creates_link(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1783,6 +1809,7 @@ def test_update_removes_stale_managed_link(tmp_path: Path, monkeypatch: pytest.M
     runtime_lock.providers,
     list(runtime_lock.assets),
     [*runtime_lock.links, LockedLink("skills", ".agents/skills")],
+    languages=runtime_lock.languages,
   )
 
   update_existing(Path.cwd())
@@ -1817,6 +1844,7 @@ def test_sync_restores_backup_for_stale_managed_link(
         backup_fingerprint=backup_fingerprint(backup_path),
       ),
     ],
+    languages=runtime_lock.languages,
   )
 
   sync_existing(Path.cwd())
@@ -1826,20 +1854,20 @@ def test_sync_restores_backup_for_stale_managed_link(
   assert not backup_path.exists()
 
 
-def test_update_migrates_legacy_v1_lockfile_to_v2(
+def test_update_migrates_legacy_v1_lockfile(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
   monkeypatch.chdir(tmp_path)
   init_runtime(Path.cwd(), ("claude",))
   lock_path = tmp_path / ".agents" / "dotagents.lock"
   lock_path.write_text(
-    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 3", "lockfile_version = 1"),
+    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 4", "lockfile_version = 1"),
     encoding="utf-8",
   )
 
   update_existing(Path.cwd())
 
-  assert read_lock(lock_path).lockfile_version == 3
+  assert read_lock(lock_path).lockfile_version == 4
 
 
 def test_uninstall_succeeds_on_legacy_v1_lockfile(
@@ -1850,7 +1878,7 @@ def test_uninstall_succeeds_on_legacy_v1_lockfile(
   init_runtime(Path.cwd(), ("claude",))
   lock_path = tmp_path / ".agents" / "dotagents.lock"
   lock_path.write_text(
-    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 3", "lockfile_version = 1"),
+    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 4", "lockfile_version = 1"),
     encoding="utf-8",
   )
 
@@ -1860,7 +1888,7 @@ def test_uninstall_succeeds_on_legacy_v1_lockfile(
   assert not (tmp_path / "CLAUDE.md.bak").exists()
 
 
-def test_update_migrates_legacy_v1_link_backup_to_fingerprinted_v2(
+def test_update_fingerprints_legacy_v1_link_backup(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
   monkeypatch.chdir(tmp_path)
@@ -1880,13 +1908,14 @@ def test_update_migrates_legacy_v1_link_backup_to_fingerprinted_v2(
     lock.providers,
     list(lock.assets),
     downgraded_links,
+    languages=lock.languages,
     skills=lock.skills,
     skillfile_sha256=lock.skillfile_sha256,
     rules_backup=lock.rules_backup,
     rules_backup_fingerprint=lock.rules_backup_fingerprint,
   )
   lock_path.write_text(
-    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 3", "lockfile_version = 1"),
+    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 4", "lockfile_version = 1"),
     encoding="utf-8",
   )
   assert read_lock(lock_path).links[0].backup_fingerprint is None
@@ -1894,7 +1923,7 @@ def test_update_migrates_legacy_v1_link_backup_to_fingerprinted_v2(
   update_existing(Path.cwd())
 
   migrated = read_lock(lock_path)
-  assert migrated.lockfile_version == 3
+  assert migrated.lockfile_version == 4
   migrated_link = next(link for link in migrated.links if link.destination == "CLAUDE.md")
   assert migrated_link.backup == "CLAUDE.md.bak"
   assert migrated_link.backup_fingerprint is not None
@@ -1902,7 +1931,7 @@ def test_update_migrates_legacy_v1_link_backup_to_fingerprinted_v2(
   update_existing(Path.cwd())
 
 
-def test_sync_migrates_legacy_v1_rules_backup_to_fingerprinted_v2(
+def test_sync_fingerprints_legacy_v1_rules_backup(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
   monkeypatch.setenv("HOME", str(tmp_path))
@@ -1916,13 +1945,14 @@ def test_sync_migrates_legacy_v1_rules_backup_to_fingerprinted_v2(
     lock.providers,
     list(lock.assets),
     list(lock.links),
+    languages=lock.languages,
     skills=lock.skills,
     skillfile_sha256=lock.skillfile_sha256,
     rules_backup=lock.rules_backup,
     rules_backup_fingerprint=None,
   )
   lock_path.write_text(
-    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 3", "lockfile_version = 1"),
+    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 4", "lockfile_version = 1"),
     encoding="utf-8",
   )
   assert read_lock(lock_path).rules_backup_fingerprint is None
@@ -1930,7 +1960,7 @@ def test_sync_migrates_legacy_v1_rules_backup_to_fingerprinted_v2(
   sync_existing(tmp_path)
 
   migrated = read_lock(lock_path)
-  assert migrated.lockfile_version == 3
+  assert migrated.lockfile_version == 4
   assert migrated.rules_backup == ".rules.bak"
   assert migrated.rules_backup_fingerprint is not None
 
@@ -2407,13 +2437,14 @@ def test_remove_provider_migrates_legacy_v1_backup_on_retained_link(
     lock.providers,
     list(lock.assets),
     downgraded_links,
+    languages=lock.languages,
     skills=lock.skills,
     skillfile_sha256=lock.skillfile_sha256,
     rules_backup=lock.rules_backup,
     rules_backup_fingerprint=lock.rules_backup_fingerprint,
   )
   lock_path.write_text(
-    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 3", "lockfile_version = 1"),
+    lock_path.read_text(encoding="utf-8").replace("lockfile_version = 4", "lockfile_version = 1"),
     encoding="utf-8",
   )
   downgraded_claude_link = next(
@@ -2424,7 +2455,7 @@ def test_remove_provider_migrates_legacy_v1_backup_on_retained_link(
   remove_provider(Path.cwd(), "copilot")
 
   migrated = read_lock(lock_path)
-  assert migrated.lockfile_version == 3
+  assert migrated.lockfile_version == 4
   claude_link = next(link for link in migrated.links if link.destination == "CLAUDE.md")
   assert claude_link.backup == "CLAUDE.md.bak"
   assert claude_link.backup_fingerprint is not None
@@ -2813,9 +2844,46 @@ def test_uninstall_rejects_asset_destination_escaping_root_via_symlinked_parent(
     runtime_lock.providers,
     [*runtime_lock.assets, LockedAsset("fake", "escape-dir/secret.txt", sha256_file(secret))],
     list(runtime_lock.links),
+    languages=runtime_lock.languages,
   )
 
   with pytest.raises(DotagentsError, match="path escapes root via symlink"):
     uninstall_existing(Path.cwd())
 
   assert secret.read_text(encoding="utf-8") == "do not touch\n"
+
+
+def test_update_legacy_rules_preserves_python_guidance(tmp_path: Path) -> None:
+  init_runtime(tmp_path, ("codex",))
+  lock_path = tmp_path / ".agents/dotagents.lock"
+  lock_path.write_text(
+    lock_path.read_text(encoding="utf-8")
+    .replace("lockfile_version = 4", "lockfile_version = 3")
+    .replace("languages = []\n", ""),
+    encoding="utf-8",
+  )
+
+  update_existing(tmp_path)
+
+  assert read_lock(lock_path).languages == ("python",)
+  rules_path = tmp_path / ".rules"
+  rules = rules_path.read_text(encoding="utf-8")
+  assert "# Python coding guidelines" in rules
+  assert "uv run pytest" in rules
+  uninstall_existing(tmp_path)
+  assert not rules_path.exists()
+
+
+def test_provider_operations_preserve_rules_selection(tmp_path: Path) -> None:
+  init_runtime(tmp_path, ("codex",), languages=("python", "rust"))
+  lock_path = tmp_path / ".agents/dotagents.lock"
+  rules_path = tmp_path / ".rules"
+  original_rules = rules_path.read_bytes()
+
+  add_provider(tmp_path, "claude")
+  assert read_lock(lock_path).languages == ("python", "rust")
+  set_provider_autonomy(tmp_path, "codex", "assist")
+  assert read_lock(lock_path).languages == ("python", "rust")
+  remove_provider(tmp_path, "claude")
+  assert read_lock(lock_path).languages == ("python", "rust")
+  assert rules_path.read_bytes() == original_rules

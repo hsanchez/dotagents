@@ -30,7 +30,8 @@ skill council
 skill cross-critique
 skill research
 EOF
-uv run dotagents init --for agy --for claude --for codex --for gemini --for copilot
+uv run dotagents init --for agy --for claude --for codex --for gemini --for copilot \
+  --language rust --language python
 uv run dotagents doctor
 uv run dotagents list providers
 uv run dotagents status
@@ -38,6 +39,8 @@ uv run dotagents sync
 uv run dotagents update
 
 test -f .rules
+grep -q '^# Rust coding guidelines$' .rules
+grep -q '^# Python coding guidelines$' .rules
 test -f .agents/dotagents.lock
 test -f .agents/agents.toml
 test -f .agents/skills/audit/SKILL.md
